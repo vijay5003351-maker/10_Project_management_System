@@ -2,7 +2,7 @@
 variable "aws_region" {
   description = "AWS region where the EC2 instance will be created"
   type        = string
-  default     = "b"
+  default     = "ap-south-1"
 }
 
 # Project name
