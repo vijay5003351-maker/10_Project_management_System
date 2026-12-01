@@ -1,0 +1,70 @@
+---
+- name: Deploy PMS Application on AWS EC2
+  hosts: aws_servers
+  become: yes
+
+  vars:
+    app_directory: /opt/pms
+    git_repository: "https://github.com/YOUR_USERNAME/YOUR_REPOSITORY.git"
+    git_branch: main
+
+  tasks:
+    # 1. Install Git
+    - name: Install Git
+      ansible.builtin.apt:
+        name: git
+        state: present
+        update_cache: yes
+
+    # 2. Create application directory
+    - name: Create PMS directory
+      ansible.builtin.file:
+        path: "{{ app_directory }}"
+        state: directory
+        mode: "0755"
+
+    # 3. Pull latest project from GitHub
+    - name: Clone or update PMS project
+      ansible.builtin.git:
+        repo: "{{ git_repository }}"
+        dest: "{{ app_directory }}"
+        version: "{{ git_branch }}"
+        update: yes
+
+    # 4. Check Docker Compose configuration
+    - name: Validate Docker Compose configuration
+      ansible.builtin.command:
+        cmd: docker compose config
+        chdir: "{{ app_directory }}"
+      changed_when: false
+
+    # 5. Build Client and Server Docker images
+    - name: Build Client and Server images
+      ansible.builtin.command:
+        cmd: docker compose build
+        chdir: "{{ app_directory }}"
+
+    # 6. Start Client and Server containers
+    - name: Start PMS application
+      ansible.builtin.command:
+        cmd: docker compose up -d --remove-orphans
+        chdir: "{{ app_directory }}"
+      register: deployment_result
+
+    # 7. Display deployment result
+    - name: Show deployment result
+      ansible.builtin.debug:
+        var: deployment_result.stdout
+
+    # 8. Check running containers
+    - name: Check Docker containers
+      ansible.builtin.command:
+        cmd: docker compose ps
+        chdir: "{{ app_directory }}"
+      register: container_status
+      changed_when: false
+
+    # 9. Display container status
+    - name: Display container status
+      ansible.builtin.debug:
+        var: container_status.stdout
