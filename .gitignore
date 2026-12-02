@@ -1,4 +1,26 @@
 node_modules
 .env
-terraform.tfstate
-terraform 
+
+# Terraform
+**/.terraform/*
+*.tfstate
+*.tfstate.*
+*.tfplan
+
+# Terraform crash logs
+crash.log
+crash.*.log
+
+# Sensitive Terraform variables
+*.tfvars
+!*.tfvars.example
+
+# Environment files
+.env
+.env.*
+
+# Node modules
+node_modules/
+
+# Logs
+*.log
