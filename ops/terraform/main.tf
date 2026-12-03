@@ -52,10 +52,10 @@ data "aws_ami" "ubuntu" {
 # Create a security group
 resource "aws_security_group" "vps_sg" {
   name        = "${var.project_name}-sg"
-  description = "Allow SSH from my public IP"
+  description = "Allow SSH from my IP and public PMS web/API traffic"
   vpc_id      = data.aws_vpc.default.id
 
-  # Allow SSH only from your IP address
+  # Keep administrative access restricted to the operator's public IP.
   ingress {
     description = "SSH access"
     from_port   = 22
@@ -64,9 +64,29 @@ resource "aws_security_group" "vps_sg" {
     cidr_blocks = [var.my_ip_cidr]
   }
 
-  # Allow outbound traffic
+  # The React/Vite preview is published on EC2 port 3000.
+  ingress {
+    description = "PMS frontend HTTP"
+    from_port   = 3000
+    to_port     = 3000
+    protocol    = "tcp"
+    cidr_blocks = ["0.0.0.0/0"]
+  }
+
+  # The browser calls the Express API directly on EC2 port 4500.
+  ingress {
+    description = "PMS API HTTP"
+    from_port   = 4500
+    to_port     = 4500
+    protocol    = "tcp"
+    cidr_blocks = ["0.0.0.0/0"]
+  }
+
+  # No inbound rule is added for MongoDB (27017); Compose keeps it internal.
+
+  # Allow outbound DNS, package downloads, and Docker image pulls.
   egress {
-    description = "Outbound traffic"
+    description = "Outbound internet access"
     from_port   = 0
     to_port     = 0
     protocol    = "-1"

@@ -1,71 +1,118 @@
 ---
-- name: Configure AWS Ubuntu EC2 Server
+- name: Install all requirements on Ubuntu EC2 for PMS
   hosts: aws_servers
-  become: yes
+  become: true
+  gather_facts: true
+
+  vars:
+    required_packages:
+      - ca-certificates
+      - curl
+      - git
+      - rsync
+      - python3
+      - python3-apt
+      - apt-transport-https
+      - software-properties-common
+
+  pre_tasks:
+    - name: Check Ubuntu operating system
+      ansible.builtin.assert:
+        that:
+          - ansible_facts.distribution == "Ubuntu"
+          - ansible_facts.distribution_version is version("24.04", ">=")
+        fail_msg: "This playbook requires Ubuntu 24.04 or newer."
+
+    - name: Display target server
+      ansible.builtin.debug:
+        msg: "Preparing {{ inventory_hostname }}"
 
   tasks:
-    - name: Update apt package cache
-      apt:
-        update_cache: yes
+    # Step 1: Update package cache
+    - name: Update Ubuntu package cache
+      ansible.builtin.apt:
+        update_cache: true
         cache_valid_time: 3600
+        lock_timeout: 300
 
-    - name: Upgrade installed packages
-      apt:
-        upgrade: dist
+    # Step 2: Install basic requirements
+    - name: Install required server packages
+      ansible.builtin.apt:
+        name: "{{ required_packages }}"
+        state: present
+        lock_timeout: 300
 
-    - name: Install required packages
-      apt:
+    # Step 3: Install Docker Engine and Docker Compose
+    - name: Install Docker and Docker Compose packages
+      ansible.builtin.apt:
         name:
-          - git
-          - curl
-          - wget
-          - unzip
-          - vim
-          - python3
-          - python3-pip
           - docker.io
           - docker-compose-v2
         state: present
+        update_cache: true
+        lock_timeout: 300
 
-    - name: Start Docker service
-      service:
+    # Step 4: Enable and start Docker
+    - name: Enable and start Docker service
+      ansible.builtin.systemd:
         name: docker
+        enabled: true
         state: started
-        enabled: yes
 
-    - name: Add ubuntu user to Docker group
-      user:
-        name: ubuntu
-        groups: docker
-        append: yes
+    # Step 5: Wait for Docker socket
+    - name: Wait for Docker socket
+      ansible.builtin.wait_for:
+        path: /var/run/docker.sock
+        state: present
+        timeout: 30
 
-    - name: Verify Docker installation
-      command: docker --version
+    # Step 6: Verify Docker installation
+    - name: Check Docker Engine version
+      ansible.builtin.command:
+        argv:
+          - docker
+          - --version
       register: docker_version
       changed_when: false
 
-    - name: Display Docker version
-      debug:
-        msg: "{{ docker_version.stdout }}"
-
-    - name: Verify Git installation
-      command: git --version
-      register: git_version
-      changed_when: false
-
-    - name: Display Git version
-      debug:
-        msg: "{{ git_version.stdout }}"
-
-    - name: Verify Docker Compose installation
-      command: docker compose version
+    # Step 7: Verify Docker Compose installation
+    - name: Check Docker Compose version
+      ansible.builtin.command:
+        argv:
+          - docker
+          - compose
+          - version
       register: compose_version
       changed_when: false
 
-    - name: Display Docker Compose version
-      debug:
-        msg: "{{ compose_version.stdout }}"
+    # Step 8: Verify Git
+    - name: Check Git installation
+      ansible.builtin.command:
+        argv:
+          - git
+          - --version
+      register: git_version
+      changed_when: false
 
-    - name: Display completion message
-      debug:
-        msg: "AWS EC2 server configuration completed successfully!"
+    # Step 9: Verify Rsync
+    - name: Check rsync installation
+      ansible.builtin.command:
+        argv:
+          - rsync
+          - --version
+      register: rsync_version
+      changed_when: false
+
+    # Step 10: Display installed versions
+    - name: Display installed requirements
+      ansible.builtin.debug:
+        msg:
+          - "Docker: {{ docker_version.stdout }}"
+          - "Docker Compose: {{ compose_version.stdout }}"
+          - "Git: {{ git_version.stdout }}"
+          - "Rsync: Installed"
+
+    # Step 11: Final confirmation
+    - name: Confirm EC2 preparation completed
+      ansible.builtin.debug:
+        msg: "All PMS host requirements installed successfully."

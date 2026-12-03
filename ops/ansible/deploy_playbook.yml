@@ -1,70 +1,304 @@
 ---
-- name: Deploy PMS Application on AWS EC2
+- name: Synchronize and deploy PMS from the local WSL workspace
   hosts: aws_servers
   become: yes
+  gather_facts: yes
 
   vars:
-    app_directory: /opt/pms
-    git_repository: "https://github.com/YOUR_USERNAME/YOUR_REPOSITORY.git"
-    git_branch: main
+    pms_project_source: "{{ playbook_dir }}/../.."
+    pms_app_directory: /opt/pms
+    pms_frontend_origin: "http://{{ ansible_host }}:3000"
+    pms_api_url: "http://{{ ansible_host }}:4500/api"
+    pms_database_url: "mongodb://mongo:27017/project"
+    pms_required_files:
+      - docker-compose.yaml
+      - Server/Dockerfile
+      - Server/package.json
+      - Client/Dockerfile
+      - Client/package.json
+      - Client/vite.config.js
+
+  pre_tasks:
+    - name: Verify the project source exists on the Ansible controller
+      ansible.builtin.stat:
+        path: "{{ pms_project_source }}/docker-compose.yaml"
+      delegate_to: localhost
+      become: no
+      run_once: true
+      register: pms_local_compose
+
+    - name: Stop if the project source path is incorrect
+      ansible.builtin.assert:
+        that:
+          - pms_local_compose.stat.exists
+          - pms_local_compose.stat.isreg
+        fail_msg: >-
+          Could not find docker-compose.yaml at {{ pms_project_source }}.
+          Check the project directory and playbook location.
+      run_once: true
+
+    - name: Verify rsync exists on the WSL controller
+      ansible.builtin.command:
+        argv:
+          - rsync
+          - --version
+      delegate_to: localhost
+      become: no
+      changed_when: false
+      run_once: true
+
+    - name: Verify Docker Compose is installed on the EC2 host
+      ansible.builtin.command:
+        argv:
+          - docker
+          - compose
+          - version
+      changed_when: false
+
+    - name: Verify remote rsync is installed
+      ansible.builtin.command:
+        argv:
+          - rsync
+          - --version
+      changed_when: false
 
   tasks:
-    # 1. Install Git
-    - name: Install Git
-      ansible.builtin.apt:
-        name: git
-        state: present
-        update_cache: yes
-
-    # 2. Create application directory
-    - name: Create PMS directory
+    - name: Create the application deployment directory
       ansible.builtin.file:
-        path: "{{ app_directory }}"
+        path: "{{ pms_app_directory }}"
         state: directory
+        owner: ubuntu
+        group: ubuntu
         mode: "0755"
 
-    # 3. Pull latest project from GitHub
-    - name: Clone or update PMS project
-      ansible.builtin.git:
-        repo: "{{ git_repository }}"
-        dest: "{{ app_directory }}"
-        version: "{{ git_branch }}"
-        update: yes
+    - name: Synchronize the project root to EC2
+      ansible.posix.synchronize:
+        src: "{{ pms_project_source }}/"
+        dest: "{{ pms_app_directory }}/"
+        mode: push
+        archive: yes
+        delete: yes
+        owner: no
+        group: no
+        rsync_opts:
+          - "--exclude=.git/"
+          - "--exclude=.aws/"
+          - "--exclude=.codex/"
+          - "--exclude=.agents/"
+          - "--exclude=.trunk/"
+          - "--exclude=node_modules/"
+          - "--exclude=dist/"
+          - "--exclude=coverage/"
+          - "--exclude=.terraform/"
+          - "--exclude=*.tfstate"
+          - "--exclude=*.tfstate.*"
+          - "--exclude=*.tfplan"
+          - "--exclude=*.tfvars"
+          - "--exclude=*.pem"
+          - "--exclude=.env*"
+          - "--exclude=*.log"
+      become: no
 
-    # 4. Check Docker Compose configuration
-    - name: Validate Docker Compose configuration
+    - name: Check required application files were copied
+      ansible.builtin.stat:
+        path: "{{ pms_app_directory }}/{{ item }}"
+      loop: "{{ pms_required_files }}"
+      register: pms_remote_files
+
+    - name: Stop if synchronization missed required files
+      ansible.builtin.assert:
+        that:
+          - >-
+            pms_remote_files.results
+            | rejectattr('stat.exists')
+            | list
+            | length == 0
+        fail_msg: >-
+          Project synchronization is incomplete. Missing:
+          {{ pms_remote_files.results
+             | rejectattr('stat.exists')
+             | map(attribute='item')
+             | join(', ') }}
+
+    - name: Set the API URL used by the browser client
+      ansible.builtin.replace:
+        path: "{{ pms_app_directory }}/docker-compose.yaml"
+        regexp: '(?m)^([ \t]*VITE_REACT_API_URL:[ \t]*)http://localhost:4500/?[ \t]*$'
+        replace: '\g<1>{{ pms_api_url }}'
+
+    - name: Map public port 3000 to the Vite preview port 5173
+      ansible.builtin.replace:
+        path: "{{ pms_app_directory }}/docker-compose.yaml"
+        regexp: '(?m)^([ \t]*)- "3000:3000"[ \t]*$'
+        replace: '\g<1>- "3000:5173"'
+
+    - name: Keep MongoDB private to the Docker network
+      ansible.builtin.replace:
+        path: "{{ pms_app_directory }}/docker-compose.yaml"
+        regexp: '(?m)^    ports:\r?\n      - "27017:27017"\r?\n'
+        replace: ""
+
+    - name: Read Compose file to validate deployment adjustments
+      ansible.builtin.slurp:
+        src: "{{ pms_app_directory }}/docker-compose.yaml"
+      register: pms_compose_source
+
+    - name: Verify API URL and service port mappings
+      ansible.builtin.assert:
+        that:
+          - "pms_api_url in (pms_compose_source.content | b64decode)"
+          - "'3000:5173' in (pms_compose_source.content | b64decode)"
+          - "'3000:3000' not in (pms_compose_source.content | b64decode)"
+          - "'27017:27017' not in (pms_compose_source.content | b64decode)"
+        fail_msg: >-
+          Compose needs the EC2 API URL, the 3000:5173 frontend mapping,
+          and no public MongoDB port before deployment can continue.
+
+    - name: Create the backend environment file with restricted permissions
+      ansible.builtin.copy:
+        dest: "{{ pms_app_directory }}/Server/.env"
+        owner: ubuntu
+        group: ubuntu
+        mode: "0600"
+        content: |
+          PORT=4500
+          db={{ pms_database_url }}
+          APPLICATION_URL={{ pms_frontend_origin }}
+      no_log: yes
+
+    - name: Validate Compose configuration without printing environment values
       ansible.builtin.command:
-        cmd: docker compose config
-        chdir: "{{ app_directory }}"
+        argv:
+          - docker
+          - compose
+          - config
+          - --quiet
+      args:
+        chdir: "{{ pms_app_directory }}"
+      changed_when: false
+      no_log: yes
+
+    - name: Read the Compose service list
+      ansible.builtin.command:
+        argv:
+          - docker
+          - compose
+          - config
+          - --services
+      args:
+        chdir: "{{ pms_app_directory }}"
+      changed_when: false
+      register: pms_compose_services
+
+    - name: Verify Compose defines the expected application services
+      ansible.builtin.assert:
+        that:
+          - "'mongo' in pms_compose_services.stdout_lines"
+          - "'01_pms_server_service' in pms_compose_services.stdout_lines"
+          - "'01_pms_client_service' in pms_compose_services.stdout_lines"
+        fail_msg: >-
+          Expected services mongo, 01_pms_server_service, and
+          01_pms_client_service were not all found in docker-compose.yaml.
+
+    - name: Build and start the application without removing named volumes
+      ansible.builtin.command:
+        argv:
+          - docker
+          - compose
+          - up
+          - --build
+          - --detach
+          - --remove-orphans
+      args:
+        chdir: "{{ pms_app_directory }}"
+
+    - name: Wait for MongoDB to respond to a ping
+      ansible.builtin.command:
+        argv:
+          - docker
+          - compose
+          - exec
+          - -T
+          - mongo
+          - mongosh
+          - --quiet
+          - --eval
+          - "db.adminCommand({ ping: 1 }).ok"
+      args:
+        chdir: "{{ pms_app_directory }}"
+      register: pms_mongo_ping
+      changed_when: false
+      retries: 12
+      delay: 5
+      until: pms_mongo_ping.stdout | trim == "1"
+      no_log: yes
+
+    - name: Verify the backend root endpoint
+      ansible.builtin.uri:
+        url: http://127.0.0.1:4500/
+        method: GET
+        status_code: 200
+        return_content: yes
+      register: pms_backend_http
+      retries: 12
+      delay: 5
+      until:
+        - pms_backend_http.status == 200
+        - pms_backend_http.content | trim == "hello"
+
+    - name: Verify the backend can query MongoDB
+      ansible.builtin.uri:
+        url: http://127.0.0.1:4500/api/admin/get
+        method: POST
+        body_format: json
+        body: {}
+        status_code: 200
+        return_content: no
+      register: pms_backend_database_check
+      retries: 12
+      delay: 5
+      until: pms_backend_database_check.status == 200
+      no_log: yes
+
+    - name: Verify the frontend responds on port 3000
+      ansible.builtin.uri:
+        url: http://127.0.0.1:3000/
+        method: GET
+        status_code: 200
+        return_content: no
+      register: pms_frontend_http
+      retries: 12
+      delay: 5
+      until: pms_frontend_http.status == 200
+
+    - name: List running Compose services
+      ansible.builtin.command:
+        argv:
+          - docker
+          - compose
+          - ps
+          - --services
+          - --status
+          - running
+      args:
+        chdir: "{{ pms_app_directory }}"
+      register: pms_running_services
       changed_when: false
 
-    # 5. Build Client and Server Docker images
-    - name: Build Client and Server images
-      ansible.builtin.command:
-        cmd: docker compose build
-        chdir: "{{ app_directory }}"
+    - name: Verify all PMS services are running
+      ansible.builtin.assert:
+        that:
+          - "'mongo' in pms_running_services.stdout_lines"
+          - "'01_pms_server_service' in pms_running_services.stdout_lines"
+          - "'01_pms_client_service' in pms_running_services.stdout_lines"
+        fail_msg: >-
+          Not all PMS services are running. Running services:
+          {{ pms_running_services.stdout_lines | join(', ') }}
 
-    # 6. Start Client and Server containers
-    - name: Start PMS application
-      ansible.builtin.command:
-        cmd: docker compose up -d --remove-orphans
-        chdir: "{{ app_directory }}"
-      register: deployment_result
-
-    # 7. Display deployment result
-    - name: Show deployment result
+    - name: Report deployment endpoints
       ansible.builtin.debug:
-        var: deployment_result.stdout
-
-    # 8. Check running containers
-    - name: Check Docker containers
-      ansible.builtin.command:
-        cmd: docker compose ps
-        chdir: "{{ app_directory }}"
-      register: container_status
-      changed_when: false
-
-    # 9. Display container status
-    - name: Display container status
-      ansible.builtin.debug:
-        var: container_status.stdout
+        msg:
+          - "Frontend: {{ pms_frontend_origin }}"
+          - "Backend: {{ pms_api_url }} (HTTP and database checks passed)"
+          - "MongoDB answered on the internal Docker network"
+          - "Running services: {{ pms_running_services.stdout_lines | join(', ') }}"

@@ -1,3 +1,4 @@
+
 services:
   mongo:
     image: mongo:6.0
@@ -5,8 +6,6 @@ services:
     restart: unless-stopped
     volumes:
       - mongo-volume:/data/db
-    ports:
-      - "27017:27017"
     networks:
       - project-network
 
@@ -28,11 +27,11 @@ services:
     build:
       context: ./Client
       args:
-        VITE_REACT_API_URL: http://localhost:4500/
+        VITE_REACT_API_URL: http://localhost:4500/api
     container_name: 01_pms_client_compose_container
     restart: unless-stopped
     ports:
-      - "3000:3000"
+      - "3000:5173"
     depends_on:
       - 01_pms_server_service
     networks:
